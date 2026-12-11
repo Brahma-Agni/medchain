@@ -1,0 +1,79 @@
+services:
+  mongo:
+    image: mongo:8.0
+    command: ["mongod", "--replSet", "rs0", "--bind_ip_all"]
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          mongosh --quiet --eval 'try { rs.status().myState === 1 } catch (e) {
+          rs.initiate({_id:"rs0",members:[{_id:0,host:"mongo:27017"}]}); false }'
+          | grep -q true
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    volumes:
+      - medchain-data:/data/db
+
+  api:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    environment:
+      MONGODB_URL: ${MONGODB_URL:-mongodb://mongo:27017/?replicaSet=rs0}
+      MONGODB_DB_NAME: ${MONGODB_DB_NAME:-medchain}
+      WEB_ORIGIN: ${WEB_ORIGIN:-http://localhost:5173}
+      MEDCHAIN_SIGNING_KEY_ID: ${MEDCHAIN_SIGNING_KEY_ID:-medchain-demo-key-01}
+      MEDCHAIN_SIGNING_PRIVATE_KEY_B64: ${MEDCHAIN_SIGNING_PRIVATE_KEY_B64:-}
+      MEDCHAIN_TRUSTED_PUBLIC_KEYS_JSON: ${MEDCHAIN_TRUSTED_PUBLIC_KEYS_JSON:-{}}
+      MEDCHAIN_DEMO_USERS_JSON: ${MEDCHAIN_DEMO_USERS_JSON:-{}}
+      MEDCHAIN_PUBLIC_BASE_URL: ${MEDCHAIN_PUBLIC_BASE_URL:-http://localhost:5173}
+      DEMO_MODE: ${DEMO_MODE:-true}
+      CHECKPOINT_DIR: ${CHECKPOINT_DIR:-/app/checkpoints}
+      APP_UID: ${APP_UID:-1000}
+      APP_GID: ${APP_GID:-1000}
+    user: "${APP_UID:-1000}:${APP_GID:-1000}"
+    volumes:
+      - ./checkpoints:/app/checkpoints
+    ports:
+      - "127.0.0.1:${API_PORT:-8000}:8000"
+    depends_on:
+      mongo:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=2)"
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+
+  web:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_API_BASE_URL: ${VITE_API_BASE_URL:-http://localhost:8000}
+    ports:
+      - "127.0.0.1:${WEB_PORT:-5173}:5173"
+    depends_on:
+      api:
+        condition: service_healthy
+
+  backend-tests:
+    profiles: [tests]
+    build:
+      context: ./backend
+      dockerfile: Dockerfile.test
+    environment:
+      MONGODB_URL: ${MONGODB_URL:-mongodb://mongo:27017/?replicaSet=rs0}
+    depends_on:
+      mongo:
+        condition: service_healthy
+
+volumes:
+  medchain-data:
