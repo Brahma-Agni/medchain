@@ -2,13 +2,21 @@
 
 MedChain is an educational local simulation. Use synthetic data only; it is not for real patient records or clinical use.
 
-## Start
+## Run after cloning
+
+You need Git and Docker with the Docker Compose plugin. Docker builds and runs MongoDB, the API, and the web app; you do not need to install Python or Node.js for this path.
 
 ```sh
+git clone <repository-url> medchain
+cd medchain
 cp .env.example .env
 mkdir -p checkpoints
 docker compose up --build
 ```
+
+Keep `docker compose up --build` running while you use the app. On the first run, Docker downloads the images and builds the API and web containers. If your local account is not UID/GID `1000:1000`, set `APP_UID` and `APP_GID` in `.env` to the values from `id -u` and `id -g` so checkpoint files are writable. The demo accounts use placeholder passwords in `.env`; replace `replace-this-demo-password` with a password you choose before signing in.
+
+Open the app at <http://localhost:5173>. Use `Ctrl+C` in the terminal to stop the foreground Compose run, or run `docker compose down` from the project directory.
 
 The API container runs as `APP_UID:APP_GID` (defaults to `1000:1000`); create `checkpoints/` as the same host user so signed exports remain locally readable. Adjust those values in `.env` if your host user uses different IDs.
 
