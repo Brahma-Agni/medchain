@@ -117,6 +117,17 @@ textarea { resize: vertical; line-height: 1.55; }
 .row-selected { background: #f8fbf9; }
 .patient-lookup { display: flex; gap: 7px; min-width: 280px; }
 .patient-lookup input { min-width: 120px; }
+.patient-create { margin-bottom: 16px; }
+.patient-create .panel-heading { margin-bottom: 2px; }
+.form-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 13px; }
+.import-row-list { display: grid; gap: 7px; max-height: 560px; overflow: auto; }
+.import-row { display: grid; grid-template-columns: 54px minmax(90px, 1fr) auto; align-items: center; gap: 8px; border-top: 1px solid #edf1ee; padding: 9px 0; color: #65766e; font-size: 10px; }
+.import-row small { grid-column: 2 / -1; color: #a25347; }
+.import-valid, .import-imported { color: #18775a; }
+.import-rejected { color: #ad5548; }
+.import-duplicate { color: #9a7934; }
+.profile-history { margin: 0 0 16px; }
+.profile-history h2 { margin-bottom: 14px; }
 .empty-state { display: grid; justify-items: center; gap: 8px; border: 1px dashed #dce6e0; border-radius: 10px; padding: 36px 22px; color: #65766d; background: rgba(255,255,255,.62); text-align: center; }
 .empty-state > span { color: #77a18e; font-size: 24px; }
 .empty-state strong { font: 700 13px Manrope, sans-serif; }
@@ -226,5 +237,5 @@ textarea { resize: vertical; line-height: 1.55; }
 .integrity-controls .button-row { margin-top: 3px; }
 
 @media (max-width: 1050px) { .app-layout { grid-template-columns: 190px minmax(0, 1fr); } .summary-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } .table-head, .table-row { grid-template-columns: minmax(160px, 1.3fr) minmax(90px, .8fr) minmax(120px, .8fr); } }
-@media (max-width: 760px) { .auth-shell { padding: 0 20px; } .auth-layout { grid-template-columns: 1fr; gap: 30px; padding: 48px 0; } .auth-intro h1 { letter-spacing: -2px; } .login-panel { max-width: none; } .app-topbar { height: auto; min-height: 68px; padding: 10px 15px; } .topbar-right { gap: 8px; } .signed-in { display: none; } .app-layout { grid-template-columns: 1fr; } .sidebar { border-right: 0; border-bottom: 1px solid var(--line); padding: 10px 13px; } .side-label, .sidebar-note { display: none; } .sidebar nav { flex-direction: row; overflow-x: auto; } .nav-item { width: auto; white-space: nowrap; } .main-content { padding: 25px 15px 36px; } .content-grid, .profile-grid, .migration-grid { grid-template-columns: 1fr; } .page-title { align-items: flex-start; flex-direction: column; } .page-title h1 { font-size: 25px; } .summary-grid { gap: 8px; } .summary-card { min-height: 100px; padding: 13px; } .table-panel { overflow-x: auto; } .table-head, .table-row { min-width: 540px; } .patient-lookup { min-width: 0; width: 100%; } .profile-facts { grid-template-columns: 1fr 1fr; } .app-footer { margin: 0 15px; } }
+@media (max-width: 760px) { .auth-shell { padding: 0 20px; } .auth-layout { grid-template-columns: 1fr; gap: 30px; padding: 48px 0 80px; } .auth-intro h1 { letter-spacing: -2px; } .login-panel { max-width: none; } .app-topbar { height: auto; min-height: 68px; padding: 10px 15px; } .topbar-right { gap: 8px; } .signed-in { display: none; } .app-layout { grid-template-columns: 1fr; } .sidebar { border-right: 0; border-bottom: 1px solid var(--line); padding: 10px 13px; } .side-label, .sidebar-note { display: none; } .sidebar nav { flex-direction: row; overflow-x: auto; } .nav-item { width: auto; white-space: nowrap; } .main-content { padding: 25px 15px 36px; } .content-grid, .profile-grid, .migration-grid, .form-columns { grid-template-columns: 1fr; } .page-title { align-items: flex-start; flex-direction: column; } .page-title h1 { font-size: 25px; } .summary-grid { gap: 8px; } .summary-card { min-height: 100px; padding: 13px; } .table-panel { overflow-x: auto; } .table-head, .table-row { min-width: 540px; } .patient-lookup { min-width: 0; width: 100%; } .profile-facts { grid-template-columns: 1fr 1fr; } .app-footer { margin: 0 15px; } }
 @media (max-width: 420px) { .demo-label { padding: 7px 8px; font-size: 8px; } .app-topbar .button { padding: 7px 8px; font-size: 9px; } .summary-card strong { font-size: 21px; } .summary-card .role-value { font-size: 14px; } .panel { padding: 17px; } .journey-panel { padding: 18px; } .button-row > .button { flex: 1; } }

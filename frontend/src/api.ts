@@ -17,6 +17,43 @@ export interface Patient {
   organization_id?: string;
   status?: string;
   synthetic?: boolean;
+  profile_version?: number;
+}
+
+export interface PatientInput {
+  patient_id?: string;
+  display_name: string;
+  date_of_birth?: string;
+  sex?: string;
+  allergies: string[];
+  conditions: string[];
+  provider_id?: string;
+  organization_id?: string;
+  status?: string;
+  synthetic: true;
+}
+
+export interface PatientUpdateInput extends Partial<Omit<PatientInput, 'patient_id' | 'synthetic'>> {
+  synthetic?: true;
+}
+
+export interface PatientImportInput {
+  source_format: 'csv' | 'json';
+  source_system: string;
+  synthetic: true;
+  content: string;
+  idempotency_key?: string;
+}
+
+export interface PatientImportReport {
+  job_id?: string;
+  status?: string;
+  received?: number;
+  accepted?: number;
+  imported?: number;
+  duplicates?: number;
+  rejected?: number;
+  rows: { row: number; patient_id?: string; status: string; error?: string; patient?: Patient }[];
 }
 
 export interface MedicalRecord {
@@ -123,6 +160,11 @@ export const api = {
   login: (username: string, password: string) => request<Omit<Session, 'token'> & { access_token: string }>('/api/v1/auth/login', { method: 'POST', body: { username, password } }),
   seed: (token: string) => request<{ patients: number; records: number }>('/api/v1/demo/seed', { method: 'POST', token }),
   patients: (token: string) => request<{ items: Patient[] }>('/api/v1/patients?limit=100', { token }),
+  createPatient: (token: string, body: PatientInput) => request<Patient>('/api/v1/patients', { method: 'POST', token, body }),
+  updatePatient: (token: string, patientId: string, body: PatientUpdateInput) => request<Patient>(`/api/v1/patients/${encodeURIComponent(patientId)}`, { method: 'PUT', token, body }),
+  patientVersions: (token: string, patientId: string) => request<{ items: { version: number; created_at: string; actor_id?: string; supersedes_version?: number; profile: Patient }[] }>(`/api/v1/patients/${encodeURIComponent(patientId)}/versions`, { token }),
+  previewPatientImport: (token: string, body: PatientImportInput) => request<PatientImportReport>('/api/v1/patients/import/preview', { method: 'POST', token, body }),
+  importPatients: (token: string, body: PatientImportInput) => request<PatientImportReport>('/api/v1/patients/import', { method: 'POST', token, body }),
   bundle: (token: string, patientId: string) => request<PatientBundle>(`/api/v1/patients/${encodeURIComponent(patientId)}/bundle`, { token }),
   createRecord: (token: string, patientId: string, body: SyntheticRecordInput) => request<MedicalRecord>(`/api/v1/patients/${encodeURIComponent(patientId)}/records`, { method: 'POST', token, body }),
   amendRecord: (token: string, patientId: string, recordId: string, body: SyntheticRecordInput) => request<MedicalRecord>(`/api/v1/patients/${encodeURIComponent(patientId)}/records/${encodeURIComponent(recordId)}/amend`, { method: 'POST', token, body }),

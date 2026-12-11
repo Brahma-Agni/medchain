@@ -115,7 +115,7 @@ def test_missing_external_checkpoint_is_incomplete(mongo_repo):
     assert any(issue.category == "missing_checkpoint" for issue in result.issues)
 
 
-def test_records_and_chains_survive_new_client_connection(mongo_repo, signing_key, keyring):
+def test_records_and_chains_survive_new_client_connection(mongo_repo, signing_key, keyring, encryption_keyring):
     from pymongo import MongoClient
 
     mongo_repo.register_patient("PAT-TEST-15")
@@ -137,6 +137,7 @@ def test_records_and_chains_survive_new_client_connection(mongo_repo, signing_ke
             database_name=mongo_repo.db.name,
             signing_key=signing_key,
             keyring=keyring,
+            encryption_keyring=encryption_keyring,
             checkpoint_dir=mongo_repo.checkpoint_dir,
         )
         assert len(reopened.list_blocks("PAT-TEST-15", "medical")) == 2

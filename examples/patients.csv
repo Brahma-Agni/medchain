@@ -1,0 +1,4 @@
+patient_id,display_name,date_of_birth,sex,allergies,conditions,provider_id,organization_id,status,synthetic
+PAT-1101,Ananya Sharma,1990-06-18,not_specified,None recorded,Fictional preventive visit,DOC-01,HOSP-01,active,true
+PAT-1102,Arjun Menon,1985-02-03,not_specified,Penicillin listed for demo,Fictional follow-up,DOC-02,HOSP-02,active,true
+PAT-1103,Kavya Rao,2001-11-29,not_specified,None recorded,Fictional records walkthrough,DOC-03,HOSP-03,active,true

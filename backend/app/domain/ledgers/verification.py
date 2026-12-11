@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from app.crypto.canonical import canonical_json, record_hash, sha256
 from app.crypto.keys import KeyRing
@@ -48,6 +48,7 @@ def _verify_chain(
     documents: Sequence[Mapping[str, Any]],
     keyring: KeyRing,
     records: Mapping[str, Mapping[str, Any]],
+    record_commitment: Callable[[Mapping[str, Any], str], str] | None = None,
     result: VerificationResult,
 ) -> tuple[int, str] | None:
     if not documents:
@@ -88,7 +89,17 @@ def _verify_chain(
                 result.add_invalid("record_hash_missing", "Referenced record has no block hash", ledger_type, expected_index)
             else:
                 result.checked_records += 1
-                if record_hash(record) != block.record_hash:
+                try:
+                    calculated_record_hash = (
+                        record_commitment(record, block.record_hash)
+                        if record_commitment is not None
+                        else record_hash(record)
+                    )
+                except (KeyError, TypeError, ValueError):
+                    result.add_invalid("record_decryption", "Referenced encrypted record could not be authenticated", ledger_type, expected_index)
+                    previous_hash = block.current_hash
+                    continue
+                if calculated_record_hash != block.record_hash:
                     result.add_invalid("record_hash", "Referenced record hash does not match", ledger_type, expected_index)
         previous_hash = block.current_hash
 
@@ -102,6 +113,7 @@ def verify_ledgers(
     audit_blocks: Sequence[Mapping[str, Any]],
     keyring: KeyRing,
     records: Mapping[str, Mapping[str, Any]] | None = None,
+    record_commitment: Callable[[Mapping[str, Any], str], str] | None = None,
     checkpoint: Checkpoint | None = None,
 ) -> VerificationResult:
     """Verify both chains and compare them to one trusted external checkpoint."""
@@ -113,6 +125,7 @@ def verify_ledgers(
         documents=medical_blocks,
         keyring=keyring,
         records=records,
+        record_commitment=record_commitment,
         result=result,
     )
     audit_head = _verify_chain(
@@ -121,6 +134,7 @@ def verify_ledgers(
         documents=audit_blocks,
         keyring=keyring,
         records=records,
+        record_commitment=record_commitment,
         result=result,
     )
 

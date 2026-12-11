@@ -1,15 +1,16 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode, type RefObject } from 'react';
 import QRCode from 'qrcode';
 import type { IScannerControls } from '@zxing/browser';
-import { api, type MedicalRecord, type Patient, type PatientBundle, type QrGrant, type QrResult, type Role, type Session, type StoredQr, type SyntheticRecordInput, type Verification } from './api';
+import { api, type MedicalRecord, type Patient, type PatientBundle, type PatientImportInput, type PatientImportReport, type PatientInput, type PatientUpdateInput, type QrGrant, type QrResult, type Role, type Session, type StoredQr, type SyntheticRecordInput, type Verification } from './api';
 
-type Page = 'overview' | 'patients' | 'records' | 'qr' | 'ledgers' | 'migration' | 'integrity';
+type Page = 'overview' | 'patients' | 'records' | 'patients-import' | 'qr' | 'ledgers' | 'migration' | 'integrity';
 type Banner = { kind: 'success' | 'error' | 'info'; text: string } | null;
 type PublicQrAccess = { state: 'loading' } | { state: 'loaded'; result: QrResult } | { state: 'error'; message: string };
 
 const navigation: { id: Page; label: string; roles?: Role[] }[] = [
   { id: 'overview', label: 'Overview' },
   { id: 'patients', label: 'Patient directory', roles: ['doctor', 'hospital_admin'] },
+  { id: 'patients-import', label: 'Bulk patient import', roles: ['hospital_admin'] },
   { id: 'records', label: 'Patient records', roles: ['patient', 'doctor', 'hospital_admin'] },
   { id: 'qr', label: 'QR access' },
   { id: 'ledgers', label: 'Ledger explorer' },
@@ -43,6 +44,12 @@ function App() {
   const [username, setUsername] = useState('patient-demo');
   const [password, setPassword] = useState('');
   const [patients, setPatients] = useState<Patient[]>([]);
+  const [patientImportFormat, setPatientImportFormat] = useState<'csv' | 'json'>('csv');
+  const [patientImportContent, setPatientImportContent] = useState('');
+  const [patientImportSource, setPatientImportSource] = useState('Fictional clinic export');
+  const [patientImportKey, setPatientImportKey] = useState(() => crypto.randomUUID());
+  const [patientImportReport, setPatientImportReport] = useState<PatientImportReport | null>(null);
+  const [patientImportPreviewed, setPatientImportPreviewed] = useState(false);
   const [datasetCounts, setDatasetCounts] = useState<{ patients: number; records: number } | null>(null);
   const [patientId, setPatientId] = useState('PAT-1001');
   const [bundle, setBundle] = useState<PatientBundle | null>(null);
@@ -176,6 +183,47 @@ function App() {
   async function loadDirectory() {
     if (!session) return;
     await run(() => api.patients(session.token), value => setPatients(value.items), 'Patient directory loaded.');
+  }
+
+  async function createPatient(input: PatientInput): Promise<boolean> {
+    if (!session) return false;
+    const result = await run(() => api.createPatient(session.token, input), value => {
+      setPatientId(value.patient_id);
+      setPage('records');
+    }, value => `Created ${value.display_name} (${value.patient_id}) with an encrypted profile and signed registration event.`);
+    if (result) {
+      await loadDirectory();
+      await loadBundle(session, result.patient_id);
+    }
+    return Boolean(result);
+  }
+
+  async function updatePatient(input: PatientUpdateInput): Promise<boolean> {
+    if (!session || !bundle) return false;
+    const result = await run(() => api.updatePatient(session.token, bundle.patient.patient_id, input), () => undefined,
+      'Patient profile version saved; the previous profile remains available in history.');
+    if (result) await loadBundle(session, bundle.patient.patient_id);
+    return Boolean(result);
+  }
+
+  async function previewPatientBatch() {
+    if (!session) return;
+    const input: PatientImportInput = { source_format: patientImportFormat, source_system: patientImportSource,
+      content: patientImportContent, synthetic: true, idempotency_key: patientImportKey };
+    const result = await run(() => api.previewPatientImport(session.token, input), value => {
+      setPatientImportReport(value);
+      setPatientImportPreviewed(true);
+    }, 'Preview complete. Check valid, duplicate, and rejected rows before importing.');
+    if (result) setPatientImportPreviewed(true);
+  }
+
+  async function importPatientBatch() {
+    if (!session) return;
+    const input: PatientImportInput = { source_format: patientImportFormat, source_system: patientImportSource,
+      content: patientImportContent, synthetic: true, idempotency_key: patientImportKey };
+    const result = await run(() => api.importPatients(session.token, input), value => setPatientImportReport(value),
+      value => `Import ${value.status}: ${value.imported ?? 0} created, ${value.duplicates ?? 0} duplicates, ${value.rejected ?? 0} rejected.`);
+    if (result) await loadDirectory();
   }
 
   async function choosePatient(id: string) {
@@ -313,19 +361,20 @@ function App() {
     <main className="app-shell">
       <header className="topbar app-topbar"><a className="brand" href="/" aria-label="MedChain home"><span className="brand-mark">M</span> medchain</a><div className="topbar-right"><span className="demo-label"><i className="demo-dot" /> Synthetic demo</span><span className="signed-in"><b>{session.user.role.replace('_', ' ')}</b> · {name}</span><button className="button button-quiet" onClick={logout}>Sign out</button></div></header>
       <div className="app-layout">
-        <aside className="sidebar"><div className="side-label">WORKSPACE</div><nav aria-label="Main navigation">{visibleNavigation.map(item => <button key={item.id} className={`nav-item ${page === item.id ? 'is-active' : ''}`} onClick={() => { if (item.id !== 'qr') { setScanning(false); scannerRef.current?.stop(); } setPage(item.id); setBanner(null); }}><span className="nav-glyph">{item.label.slice(0, 1)}</span>{item.label}</button>)}</nav><div className="sidebar-note"><strong>Simulation mode</strong><span>All patient and clinical data are synthetic examples.</span></div></aside>
+        <aside className="sidebar"><div className="side-label">WORKSPACE</div><nav aria-label="Main navigation">{visibleNavigation.map(item => <button key={item.id} className={`nav-item ${page === item.id ? 'is-active' : ''}`} onClick={() => { if (item.id !== 'qr') { setScanning(false); scannerRef.current?.stop(); } setPage(item.id); setBanner(null); if (item.id === 'patients') void loadDirectory(); }}><span className="nav-glyph">{item.label.slice(0, 1)}</span>{item.label}</button>)}</nav><div className="sidebar-note"><strong>Simulation mode</strong><span>Patient and medical details here are fictional.</span></div></aside>
         <section className="main-content">
           {banner && <BannerView banner={banner} />}
           {page === 'overview' && <OverviewPage session={session} patients={patients} datasetCounts={datasetCounts} bundle={bundle} busy={busy} onSeed={() => void run(() => api.seed(session.token), value => { setDatasetCounts(value); void loadDirectory(); }, value => `Seeded ${value.patients} synthetic patients and ${value.records} records.`)} onDirectory={() => { setPage('patients'); void loadDirectory(); }} onOpenRecords={() => setPage('records')} onOpenQr={() => setPage('qr')} />}
-          {page === 'patients' && <PatientsPage patients={patients} busy={busy} selectedId={patientId} onLoad={() => void loadDirectory()} onSelect={id => { void choosePatient(id); setPage('records'); }} />}
-          {page === 'records' && <RecordsPage session={session} patientId={patientId} bundle={bundle} verification={verification} busy={busy} onPatientId={setPatientId} onLoad={() => session && void loadBundle(session, patientId)} onVerify={() => void verifyPatient()} onCreateRecord={createPatientRecord} onAmendRecord={amendPatientRecord} />}
+          {page === 'patients' && <PatientsPage patients={patients} busy={busy} selectedId={patientId} canCreate={['doctor', 'hospital_admin'].includes(session.user.role)} onCreate={createPatient} onLoad={() => void loadDirectory()} onSelect={id => { void choosePatient(id); setPage('records'); }} />}
+          {page === 'patients-import' && <PatientImportPage format={patientImportFormat} setFormat={value => { setPatientImportFormat(value); setPatientImportPreviewed(false); setPatientImportReport(null); setPatientImportKey(crypto.randomUUID()); }} content={patientImportContent} setContent={value => { setPatientImportContent(value); setPatientImportPreviewed(false); setPatientImportReport(null); setPatientImportKey(crypto.randomUUID()); }} source={patientImportSource} setSource={setPatientImportSource} report={patientImportReport} previewed={patientImportPreviewed} busy={busy} onPreview={() => void previewPatientBatch()} onImport={() => void importPatientBatch()} />}
+          {page === 'records' && <RecordsPage session={session} patientId={patientId} bundle={bundle} verification={verification} busy={busy} onPatientId={setPatientId} onLoad={() => session && void loadBundle(session, patientId)} onVerify={() => void verifyPatient()} onCreateRecord={createPatientRecord} onAmendRecord={amendPatientRecord} onUpdatePatient={updatePatient} onPatientVersions={id => api.patientVersions(session.token, id)} />}
           {page === 'qr' && <QrPage session={session} patientId={patientId} scopes={qrScopes} grant={qrGrant} credentials={qrCredentials} image={qrImage} input={qrInput} setInput={setQrInput} result={qrResult} scanning={scanning} videoRef={videoRef} busy={busy} onPatientId={setPatientId} onIssue={createQr} onValidate={validateScannedQr} onScan={() => setScanning(value => !value)} onClear={() => { setQrGrant(null); setQrResult(null); setQrInput(''); }} onRevoke={() => void revokeQr()} onRevokeCredential={id => void revokeListedQr(id)} />}
           {page === 'ledgers' && <LedgerPage patientId={patientId} setPatientId={setPatientId} kind={ledgerKind} rows={ledgerRows} history={historyRows} checkpoints={checkpointRows} busy={busy} onLoad={() => void selectLedger(ledgerKind)} onKind={kind => { setLedgerKind(kind); void selectLedger(kind); }} onHistory={() => void loadAccessHistory()} onCheckpoints={() => void loadCheckpoints()} />}
           {page === 'migration' && <MigrationPage format={migrationFormat} setFormat={setMigrationFormat} text={migrationText} setText={setMigrationText} fileName={migrationFile} setFileName={setMigrationFile} result={migrationResult} busy={busy} onSubmit={submitImport} />}
           {page === 'integrity' && <IntegrityPage patientId={patientId} setPatientId={setPatientId} recordId={tamperRecord} setRecordId={setTamperRecord} active={tamperActive} verification={tamperVerification} busy={busy} onTamper={() => void runTamper(false)} onReset={() => void runTamper(true)} />}
         </section>
       </div>
-      <footer className="app-footer"><span>MedChain <i>/</i> Phase 9 demo ready</span><span>Local simulation · Not for clinical use</span></footer>
+      <footer className="app-footer"><span>MedChain <i>/</i> Synthetic-data demo</span><span>Local simulation · Not for clinical use</span></footer>
     </main>
   );
 }
@@ -348,17 +397,65 @@ function OverviewPage({ session, patients, datasetCounts, bundle, busy, onSeed, 
   </>;
 }
 
-function PatientsPage({ patients, busy, selectedId, onLoad, onSelect }: { patients: Patient[]; busy: boolean; selectedId: string; onLoad: () => void; onSelect: (id: string) => void }) {
-  return <><PageTitle eyebrow="PATIENT DIRECTORY" title="Patient directory" detail="Doctors and admins can open any patient's record." action={<button className="button button-primary" onClick={onLoad} disabled={busy}>Refresh directory</button>} />{patients.length === 0 ? <EmptyState title="No directory loaded" detail="Initialize the demo dataset from Overview, then refresh this directory." /> : <section className="panel table-panel"><div className="table-head"><span>Patient</span><span>Patient ID</span><span /></div>{patients.map(patient => <div className={`table-row ${selectedId === patient.patient_id ? 'row-selected' : ''}`} key={patient.patient_id}><div className="patient-cell"><span className="avatar">{patient.display_name.slice(0, 1)}</span><div><strong>{patient.display_name}</strong></div></div><code>{patient.patient_id}</code><button className="text-button" onClick={() => onSelect(patient.patient_id)}>Open patient record →</button></div>)}</section>}</>;
+function PatientsPage({ patients, busy, selectedId, canCreate, onCreate, onLoad, onSelect }: { patients: Patient[]; busy: boolean; selectedId: string; canCreate: boolean; onCreate: (input: PatientInput) => Promise<boolean>; onLoad: () => void; onSelect: (id: string) => void }) {
+  return <><PageTitle eyebrow="PATIENT DIRECTORY" title="Patient directory" detail="Create a fictional patient, then open the profile to add records and issue a QR." action={<button className="button button-secondary" onClick={onLoad} disabled={busy}>Refresh directory</button>} />
+    {canCreate && <PatientCreateForm busy={busy} onCreate={onCreate} />}
+    {patients.length === 0 ? <EmptyState title="No directory loaded" detail="Initialize the fictional patient set from Overview, or create a patient using the form above." /> : <section className="panel table-panel"><div className="table-head"><span>Patient</span><span>Patient ID</span><span /></div>{patients.map(patient => <div className={`table-row ${selectedId === patient.patient_id ? 'row-selected' : ''}`} key={patient.patient_id}><div className="patient-cell"><span className="avatar">{patient.display_name.slice(0, 1)}</span><div><strong>{patient.display_name}</strong></div></div><code>{patient.patient_id}</code><button className="text-button" onClick={() => onSelect(patient.patient_id)}>Open patient record →</button></div>)}</section>}</>;
 }
 
-function RecordsPage({ session, patientId, bundle, verification, busy, onPatientId, onLoad, onVerify, onCreateRecord, onAmendRecord }: { session: Session; patientId: string; bundle: PatientBundle | null; verification: Verification | null; busy: boolean; onPatientId: (value: string) => void; onLoad: () => void; onVerify: () => void; onCreateRecord: (input: SyntheticRecordInput) => Promise<boolean>; onAmendRecord: (recordId: string, input: SyntheticRecordInput) => Promise<boolean> }) {
+function PatientCreateForm({ busy, onCreate }: { busy: boolean; onCreate: (input: PatientInput) => Promise<boolean> }) {
+  const [patientId, setPatientId] = useState('');
+  const [displayName, setDisplayName] = useState('');
+  const [dateOfBirth, setDateOfBirth] = useState('');
+  const [conditions, setConditions] = useState('');
+  const [allergies, setAllergies] = useState('');
+  const [fictional, setFictional] = useState(true);
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const saved = await onCreate({ patient_id: patientId.trim() || undefined, display_name: displayName.trim(),
+      date_of_birth: dateOfBirth || undefined, conditions: splitList(conditions), allergies: splitList(allergies), synthetic: true });
+    if (saved) { setPatientId(''); setDisplayName(''); setDateOfBirth(''); setConditions(''); setAllergies(''); }
+  }
+  return <form className="panel stack-form patient-create" onSubmit={submit}><div className="panel-heading"><div><div className="panel-kicker">CREATE PATIENT</div><h2>New fictional profile</h2></div><span className="subtle-tag">Encrypted before storage</span></div>
+    <div className="form-columns"><label>Patient ID <span className="form-hint">Leave blank to generate</span><input value={patientId} onChange={event => setPatientId(event.target.value)} maxLength={64} placeholder="PAT-1042" /></label><label>Full name<input value={displayName} onChange={event => setDisplayName(event.target.value)} maxLength={120} placeholder="Aarav Mehta" required /></label><label>Date of birth<input type="date" value={dateOfBirth} onChange={event => setDateOfBirth(event.target.value)} /></label><label>Conditions <span className="form-hint">Separate multiple entries with semicolons</span><input value={conditions} onChange={event => setConditions(event.target.value)} placeholder="Fictional follow-up" /></label><label>Allergies <span className="form-hint">Separate multiple entries with semicolons</span><input value={allergies} onChange={event => setAllergies(event.target.value)} placeholder="None recorded" /></label></div>
+    <label className="synthetic-confirm"><input type="checkbox" checked={fictional} onChange={event => setFictional(event.target.checked)} required /><span>All details are fictional and created only for this demonstration.</span></label><div className="button-row"><button className="button button-primary" disabled={busy || !fictional || !displayName.trim()}>{busy ? 'Creating…' : 'Create patient profile'}</button></div>
+  </form>;
+}
+
+function splitList(value: string) { return value.split(';').map(item => item.trim()).filter(Boolean); }
+
+function PatientImportPage({ format, setFormat, content, setContent, source, setSource, report, previewed, busy, onPreview, onImport }: { format: 'csv' | 'json'; setFormat: (value: 'csv' | 'json') => void; content: string; setContent: (value: string) => void; source: string; setSource: (value: string) => void; report: PatientImportReport | null; previewed: boolean; busy: boolean; onPreview: () => void; onImport: () => void }) {
+  return <><PageTitle eyebrow="BULK PATIENT INTAKE" title="Import patient profiles" detail="Preview a synthetic CSV or JSON file. Each accepted patient is encrypted and receives signed registration and audit events." /><div className="content-grid migration-grid"><section className="panel stack-form"><div className="panel-kicker">IMPORT FILE</div><label>Format<select value={format} onChange={event => setFormat(event.target.value as 'csv' | 'json')}><option value="csv">CSV</option><option value="json">JSON</option></select></label><label>Source name<input value={source} onChange={event => setSource(event.target.value)} maxLength={120} required /></label><label>Choose a file<input type="file" accept={format === 'csv' ? '.csv,text/csv' : '.json,application/json'} onChange={event => { const file = event.target.files?.[0]; if (file) void file.text().then(setContent); }} /></label><label>Or paste rows<textarea className="code-textarea" rows={12} value={content} onChange={event => setContent(event.target.value)} placeholder={format === 'csv' ? 'patient_id,display_name,date_of_birth,conditions,allergies\nPAT-1042,Aarav Mehta,1990-04-12,fictional follow-up,None recorded' : '[{"patient_id":"PAT-1042","display_name":"Aarav Mehta","conditions":["fictional follow-up"]}]'} /></label><div className="synthetic-confirm"><span>✓</span><div><b>Fictional data only</b><small>Only rows marked synthetic can be accepted.</small></div></div><div className="button-row"><button className="button button-secondary" disabled={busy || !content.trim()} onClick={onPreview}>Preview rows</button><button className="button button-primary" onClick={onImport} disabled={busy || !previewed || !report?.accepted}>{busy ? 'Working…' : 'Import accepted patients'}</button></div></section><section className="panel"><div className="panel-kicker">VALIDATION REPORT</div><h2>{report ? 'Rows reviewed' : 'No preview yet'}</h2>{report ? <><div className="import-stats"><div><b>{report.accepted ?? report.imported ?? 0}</b><small>{previewed ? 'Ready' : 'Imported'}</small></div><div><b>{report.duplicates ?? 0}</b><small>Duplicates</small></div><div><b>{report.rejected ?? 0}</b><small>Rejected</small></div></div><div className="import-row-list">{report.rows.map(row => <div className="import-row" key={`${row.row}-${row.patient_id || 'unknown'}`}><span>Row {row.row}</span><code>{row.patient_id || 'ID missing'}</code><strong className={`import-${row.status}`}>{row.status}</strong>{row.error && <small>{row.error}</small>}</div>)}</div></> : <EmptyState title="Preview before import" detail="The report identifies valid rows, repeated IDs, and missing fields before any profile is written." />}</section></div></>;
+}
+
+function PatientProfileEditor({ patient, busy, onCancel, onSave }: { patient: Patient; busy: boolean; onCancel: () => void; onSave: (value: PatientUpdateInput) => Promise<boolean> }) {
+  const [displayName, setDisplayName] = useState(patient.display_name);
+  const [dateOfBirth, setDateOfBirth] = useState(patient.date_of_birth || '');
+  const [conditions, setConditions] = useState(patient.conditions?.join('; ') || '');
+  const [allergies, setAllergies] = useState(patient.allergies?.join('; ') || '');
+  const [provider, setProvider] = useState(patient.provider_id || '');
+  const [organization, setOrganization] = useState(patient.organization_id || '');
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (await onSave({ display_name: displayName.trim(), date_of_birth: dateOfBirth || undefined,
+      conditions: splitList(conditions), allergies: splitList(allergies), provider_id: provider || undefined,
+      organization_id: organization || undefined })) onCancel();
+  }
+  return <form className="panel stack-form patient-create" onSubmit={submit}><div className="panel-kicker">NEW PROFILE VERSION</div><h2>Edit patient details</h2><label>Full name<input value={displayName} onChange={event => setDisplayName(event.target.value)} maxLength={120} required /></label><div className="form-columns"><label>Date of birth<input type="date" value={dateOfBirth} onChange={event => setDateOfBirth(event.target.value)} /></label><label>Provider<input value={provider} onChange={event => setProvider(event.target.value)} maxLength={80} /></label><label>Organization<input value={organization} onChange={event => setOrganization(event.target.value)} maxLength={80} /></label><label>Conditions<input value={conditions} onChange={event => setConditions(event.target.value)} /></label><label>Allergies<input value={allergies} onChange={event => setAllergies(event.target.value)} /></label></div><div className="button-row"><button className="button button-primary" disabled={busy}>{busy ? 'Saving…' : 'Save new profile version'}</button><button className="button button-secondary" type="button" onClick={onCancel}>Cancel</button></div></form>;
+}
+
+function RecordsPage({ session, patientId, bundle, verification, busy, onPatientId, onLoad, onVerify, onCreateRecord, onAmendRecord, onUpdatePatient, onPatientVersions }: { session: Session; patientId: string; bundle: PatientBundle | null; verification: Verification | null; busy: boolean; onPatientId: (value: string) => void; onLoad: () => void; onVerify: () => void; onCreateRecord: (input: SyntheticRecordInput) => Promise<boolean>; onAmendRecord: (recordId: string, input: SyntheticRecordInput) => Promise<boolean>; onUpdatePatient: (input: PatientUpdateInput) => Promise<boolean>; onPatientVersions: (patientId: string) => Promise<{ items: { version: number; created_at: string; actor_id?: string; supersedes_version?: number; profile: Patient }[] }> }) {
   const patient = session.user.role === 'patient';
   const doctor = ['doctor', 'hospital_admin'].includes(session.user.role);
   const [amending, setAmending] = useState<MedicalRecord | null>(null);
+  const [editingProfile, setEditingProfile] = useState(false);
+  const [profileVersions, setProfileVersions] = useState<{ version: number; created_at: string; actor_id?: string; supersedes_version?: number; profile: Patient }[]>([]);
+  const [showProfileHistory, setShowProfileHistory] = useState(false);
   return <><PageTitle eyebrow="PATIENT WORKSPACE" title={bundle?.patient.display_name || 'Patient records'} detail="Review the profile and chronological timeline. Integrity verification is an independent action." action={!patient && <div className="patient-lookup"><input aria-label="Patient ID" value={patientId} onChange={event => onPatientId(event.target.value)} /><button className="button button-primary" onClick={onLoad} disabled={busy}>Load records</button></div>} />
     {!bundle ? <EmptyState title="Patient details are not loaded" detail="Doctors and admins can enter any patient ID. Patient accounts can access their own profile only." /> : <>
-      <div className="profile-grid"><section className="panel profile-card"><div className="profile-heading"><span className="avatar avatar-large">{bundle.patient.display_name.slice(0, 1)}</span><div><div className="panel-kicker">SYNTHETIC PATIENT</div><h2>{bundle.patient.display_name}</h2><code>{bundle.patient.patient_id}</code></div></div><div className="profile-facts"><div><small>DATE OF BIRTH</small><strong>{bundle.patient.date_of_birth || '—'}</strong></div><div><small>PROVIDER</small><strong>{bundle.patient.provider_id || '—'}</strong></div><div><small>ORGANIZATION</small><strong>{bundle.patient.organization_id || '—'}</strong></div></div>{bundle.patient.conditions?.length ? <p className="muted"><b>Conditions:</b> {bundle.patient.conditions.join(' · ')}</p> : null}{bundle.patient.allergies?.length ? <p className="muted"><b>Allergies:</b> {bundle.patient.allergies.join(' · ')}</p> : null}{bundle.patient.status && <p className="muted"><b>Status:</b> {bundle.patient.status}</p>}</section><VerificationCard verification={verification || bundle.verification} /></div>
+      <div className="profile-grid"><section className="panel profile-card"><div className="profile-heading"><span className="avatar avatar-large">{bundle.patient.display_name.slice(0, 1)}</span><div><div className="panel-kicker">SYNTHETIC PATIENT · PROFILE V{bundle.patient.profile_version || 1}</div><h2>{bundle.patient.display_name}</h2><code>{bundle.patient.patient_id}</code></div></div><div className="profile-facts"><div><small>DATE OF BIRTH</small><strong>{bundle.patient.date_of_birth || '—'}</strong></div><div><small>PROVIDER</small><strong>{bundle.patient.provider_id || '—'}</strong></div><div><small>ORGANIZATION</small><strong>{bundle.patient.organization_id || '—'}</strong></div></div>{bundle.patient.conditions?.length ? <p className="muted"><b>Conditions:</b> {bundle.patient.conditions.join(' · ')}</p> : null}{bundle.patient.allergies?.length ? <p className="muted"><b>Allergies:</b> {bundle.patient.allergies.join(' · ')}</p> : null}{bundle.patient.status && <p className="muted"><b>Status:</b> {bundle.patient.status}</p>}{doctor && <div className="button-row"><button className="button button-secondary" onClick={() => setEditingProfile(value => !value)}>{editingProfile ? 'Close profile editor' : 'Edit patient profile'}</button><button className="button button-quiet" onClick={() => { setShowProfileHistory(value => !value); void onPatientVersions(bundle.patient.patient_id).then(value => setProfileVersions(value.items)); }}>Profile history</button></div>}</section><VerificationCard verification={verification || bundle.verification} /></div>
+      {doctor && editingProfile && <PatientProfileEditor patient={bundle.patient} busy={busy} onCancel={() => setEditingProfile(false)} onSave={async value => { const saved = await onUpdatePatient(value); if (saved) setEditingProfile(false); return saved; }} />}
+      {doctor && showProfileHistory && <section className="panel profile-history"><div className="panel-kicker">IMMUTABLE PROFILE HISTORY</div><h2>Previous profile versions</h2>{profileVersions.length ? profileVersions.map(item => <div className="import-row" key={item.version}><b>Version {item.version}</b><span>{displayDate(item.created_at)}</span><span>{item.actor_id || 'system'}</span><span>{item.profile.display_name}</span></div>) : <p className="muted">No profile history has been loaded.</p>}</section>}
       <section className="panel timeline-panel"><div className="panel-heading"><div><div className="panel-kicker">RECORD RETRIEVAL</div><h2>Chronological timeline</h2></div><div className="button-row"><span className="subtle-tag">{bundle.records.length} synthetic records</span><button className="button button-secondary" onClick={onVerify} disabled={busy}>Run verification</button></div></div>{bundle.timeline.map((record, index) => { const successor = bundle.records.find(item => item.supersedes_record_id === record.record_id); return <RecordCard key={record.record_id} record={record} index={index} supersededBy={successor?.record_id} canAmend={doctor && !successor} onAmend={() => setAmending(record)} />; })}</section>
       {doctor && (amending ? <RecordEditor key={amending.record_id} record={amending} busy={busy} onCancel={() => setAmending(null)} onSave={input => onAmendRecord(amending.record_id, input)} /> : <RecordEditor busy={busy} onCancel={() => undefined} onSave={onCreateRecord} />)}
       {patient && <div className="notice-inline">You can view your own synthetic records. Doctors and admins can view all patient records after signing in. Access is recorded in the audit ledger.</div>}

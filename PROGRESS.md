@@ -1,8 +1,8 @@
 # MedChain Progress
 
-**Current phase:** Phases 1–8 complete  
-**Status:** Demo-ready local educational simulation  
-**Current workspace state:** Compose app with role-aware frontend workflows, eight-patient synthetic dataset, migration, authenticated role-based patient access, QR access, audit, ledgers, checkpoints, verification, and reversible tamper demonstration. Consent grant endpoints and UI were retired by ADR 0007. This workspace has no Git metadata; local signing material and checkpoint exports remain ignored.
+**Current phase:** Phase 10 — encrypted patient intake and profile versioning
+**Status:** Phase 10 complete; live application walkthrough and acceptance checks passed
+**Current workspace state:** Existing patient timeline, record versioning, QR bearer reads, ledgers, and tamper demo are preserved. New patient profile CRUD, CSV/JSON bulk intake, AES-256-GCM document encryption, keyed record commitments, and explicit legacy migration are implemented. Final evidence and known limits are recorded in [PROJECT_STATUS.md](PROJECT_STATUS.md).
 
 ## Phase 0 — complete
 
@@ -139,8 +139,26 @@ The host already had port 8000 occupied, so the integration run used ports 18000
 - The tamper backup is an application-level temporary copy in the same MongoDB database; it demonstrates detection and can restore the named record, but it is not an independent backup.
 - Docker is installed. Python 3.10.12, Node 24.18.0, npm 11.16.0, and Docker Compose v5.1.3 are available on the host. Git is installed, but this workspace has no Git metadata.
 
-## Current access policy (2026-12-11)
+## Current access policy
 
-- Doctors and hospital admins can read/create/amend all synthetic patient records; patient accounts can read only their own. Other roles are denied patient record access.
-- Consent grants are no longer part of the UI or API. QR validation requires authentication and returns the patient profile plus complete record payloads for authorized users.
-- See [ADR 0007](adr/0007-role-based-patient-access.md).
+- Doctors and hospital admins can read/update synthetic patient profiles and create/amend synthetic records; patient accounts can read only their own. Admins can bulk import synthetic patient profiles.
+- The prior consent grant flow is retired. New QR credentials are short-lived bearer links restricted to one patient's profile and record reads, as described in [ADR 0008](adr/0008-qr-bearer-record-access.md).
+- AES keys are configured outside MongoDB. Existing plaintext data is not rewritten on startup; use the documented backup and explicit migration workflow.
+
+## Phase 10 — encrypted patient intake and profile versioning
+
+- [x] AES-256-GCM persistence encryption for complete patient profiles and medical-record documents; key-version metadata, environment keyring, and authenticated associated data.
+- [x] Privacy-preserving HMAC-SHA-256 commitments for new record events; legacy plaintext records remain verifiable after in-place encryption migration.
+- [x] Individual patient create/read/update and immutable encrypted profile history with signed patient events.
+- [x] Admin CSV/JSON patient import preview, row validation, duplicate handling, idempotency, persisted job reports, and audit events. XLSX is not enabled.
+- [x] Explicit synthetic-only plaintext migration command with dry-run, batched writes, result report, and post-migration ledger verification. Migration is not automatic.
+- [x] Frontend directory create/edit, profile history, bulk-import preview/results, and integration with existing record/timeline/QR views.
+- [x] Backend integration suite: 39 passed on isolated MongoDB, including AES-GCM tampering, key rotation, encrypted-at-rest inspection, profile/record versions, CSV/JSON imports, idempotent retry, legacy hash verification, and `PUT` CORS preflight.
+- [x] Frontend production build and Compose configuration validation passed.
+- [x] Live browser walkthrough: seeded 8 patients/32 records, created a new patient, created and amended a record, edited the profile and viewed both profile versions, and previewed/imported a CSV row while correctly identifying a duplicate.
+- [x] Live QR UI created a short-lived bearer QR. API acceptance retrieved the matching patient profile and 2 record versions with `VALID` integrity; second use returned 401.
+- [x] Direct MongoDB inspection confirmed patient profiles and full record content are stored in encrypted fields with no plaintext display name, summary, or payload in those source documents.
+- [x] `docker compose --env-file .env.example config --quiet`, Python compilation, frontend build, Phase 1 smoke script, and browser `PUT` CORS preflight passed. The browser walkthrough found and led to fixing the missing `PUT` CORS method.
+- [x] Full Phase 10 evidence and limitations are recorded in [PROJECT_STATUS.md](PROJECT_STATUS.md).
+
+See [ADR 0009](adr/0009-encrypted-patient-data-and-imports.md). Do not use real patient data.

@@ -78,7 +78,7 @@ def test_qr_retrieval_is_patient_scoped_for_all_eight_synthetic_patients(mongo_r
             mongo_repo,
             patient_id=patient_id,
             issuer=session["user"],
-            scopes=["patient:read", "records:read", "verify"],
+            scopes=["patient:read", "records:read"],
             expires_in_minutes=15,
             max_uses=1,
             public_base_url="http://localhost:5173",

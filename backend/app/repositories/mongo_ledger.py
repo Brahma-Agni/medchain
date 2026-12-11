@@ -12,6 +12,7 @@ from uuid import uuid4
 from pymongo import ASCENDING, MongoClient
 
 from app.crypto.canonical import canonical_json, record_hash, utcnow
+from app.crypto.encryption import EncryptionError, EncryptionKeyring
 from app.crypto.keys import KeyRing, SigningKey
 from app.domain.ledgers.blocks import GENESIS_PREVIOUS_HASH, LedgerBlock, LedgerType, build_block
 from app.domain.ledgers.checkpoints import Checkpoint, create_checkpoint, export_checkpoint, load_checkpoint
@@ -21,6 +22,10 @@ PATIENT_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 
 
 class PatientNotFound(LookupError):
+    pass
+
+
+class PatientAlreadyExists(ValueError):
     pass
 
 
@@ -42,15 +47,18 @@ class MongoLedgerRepository:
         database_name: str,
         signing_key: SigningKey,
         keyring: KeyRing,
+        encryption_keyring: EncryptionKeyring,
         checkpoint_dir: str | Path,
     ) -> None:
         self.client = client
         self.db = client[database_name]
         self.signing_key = signing_key
         self.keyring = keyring
+        self.encryption_keyring = encryption_keyring
         self.keyring.add_base64(signing_key.key_id, signing_key.public_key_b64)
         self.checkpoint_dir = Path(checkpoint_dir)
         self.patients = self.db["patients"]
+        self.patient_versions = self.db["patient_versions"]
         self.doctors = self.db["doctors"]
         self.organizations = self.db["organizations"]
         self.records = self.db["medical_records"]
@@ -60,6 +68,7 @@ class MongoLedgerRepository:
         self.idempotency = self.db["idempotency_records"]
         self.checkpoints = self.db["integrity_checkpoints"]
         self.legacy_imports = self.db["legacy_imports"]
+        self.patient_import_jobs = self.db["patient_import_jobs"]
         self.users = self.db["users"]
         self.user_sessions = self.db["user_sessions"]
         self.access_tokens = self.db["access_tokens"]
@@ -70,6 +79,7 @@ class MongoLedgerRepository:
 
     def ensure_indexes(self) -> None:
         self.patients.create_index([("patient_id", ASCENDING)], unique=True)
+        self.patient_versions.create_index([("patient_id", ASCENDING), ("version", ASCENDING)], unique=True)
         self.doctors.create_index([("doctor_id", ASCENDING)], unique=True)
         self.organizations.create_index([("organization_id", ASCENDING)], unique=True)
         self.records.create_index([("patient_id", ASCENDING), ("record_id", ASCENDING)], unique=True)
@@ -88,6 +98,7 @@ class MongoLedgerRepository:
         self.checkpoints.create_index([("patient_id", ASCENDING), ("created_at", ASCENDING)])
         self.checkpoints.create_index([("checkpoint_id", ASCENDING)], unique=True)
         self.legacy_imports.create_index([("import_id", ASCENDING)], unique=True)
+        self.patient_import_jobs.create_index([("idempotency_key", ASCENDING)], unique=True)
         self.users.create_index([("username", ASCENDING)], unique=True)
         self.user_sessions.create_index([("token_hash", ASCENDING)], unique=True)
         self._ensure_expiry_lookup_index(self.user_sessions)
@@ -132,7 +143,9 @@ class MongoLedgerRepository:
         with self.client.start_session() as session:
             return session.with_transaction(operation)
 
-    def _insert_genesis(self, session: Any, patient_id: str, ledger_type: LedgerType, event_id: str) -> dict[str, Any]:
+    def _insert_genesis(
+        self, session: Any, patient_id: str, ledger_type: LedgerType, event_id: str, profile_commitment: str
+    ) -> dict[str, Any]:
         block = build_block(
             signing_key=self.signing_key,
             patient_id=patient_id,
@@ -141,6 +154,7 @@ class MongoLedgerRepository:
             event_id=event_id,
             event_type="PATIENT_REGISTERED",
             previous_hash=GENESIS_PREVIOUS_HASH,
+            record_hash=profile_commitment,
         ).to_document()
         self._blocks(ledger_type).insert_one(dict(block), session=session)
         self.heads.insert_one(
@@ -154,7 +168,9 @@ class MongoLedgerRepository:
         )
         return block
 
-    def register_patient(self, patient_id: str, profile: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    def register_patient(
+        self, patient_id: str, profile: Mapping[str, Any] | None = None, *, allow_existing: bool = True
+    ) -> dict[str, Any]:
         """Create synthetic patient identity and both shared-event genesis blocks."""
         self._validate_patient_id(patient_id)
         profile_document = dict(profile or {})
@@ -162,33 +178,119 @@ class MongoLedgerRepository:
             raise ValueError("profile patient_id must match the registration patient_id")
         profile_document["patient_id"] = patient_id
         profile_document["synthetic"] = True
+        profile_document["profile_version"] = 1
         event_id = f"REG-{uuid4()}"
 
         def operation(session: Any) -> dict[str, Any]:
             existing = self.patients.find_one({"patient_id": patient_id}, session=session)
             if existing:
-                display_name = profile_document.get("display_name")
-                if display_name and existing.get("display_name") != display_name:
-                    self.patients.update_one(
-                        {"patient_id": patient_id}, {"$set": {"display_name": display_name}}, session=session
-                    )
-                    existing["display_name"] = display_name
-                return {key: value for key, value in existing.items() if key != "_id"}
+                if not allow_existing:
+                    raise PatientAlreadyExists("patient_id already exists")
+                return {"patient": self._decode_patient(existing)}
             profile_document["created_at"] = utcnow()
-            self.patients.insert_one(dict(profile_document), session=session)
-            medical = self._insert_genesis(session, patient_id, "medical", event_id)
-            audit = self._insert_genesis(session, patient_id, "audit", event_id)
-            return {"patient": profile_document, "medical_genesis": medical, "audit_genesis": audit}
+            encrypted_profile = self.encryption_keyring.encrypt(
+                profile_document,
+                patient_id=patient_id,
+                document_id=patient_id,
+                version=1,
+                content_type="patient-profile",
+            )
+            stored = {
+                "patient_id": patient_id,
+                "synthetic": True,
+                "created_at": profile_document["created_at"],
+                "profile_version": 1,
+                "encrypted_profile": encrypted_profile,
+            }
+            self.patients.insert_one(dict(stored), session=session)
+            self.patient_versions.insert_one(
+                {"patient_id": patient_id, "version": 1, "created_at": profile_document["created_at"],
+                 "actor_id": "system", "encrypted_profile": encrypted_profile},
+                session=session,
+            )
+            commitment = self.encryption_keyring.commitment(profile_document)
+            medical = self._insert_genesis(session, patient_id, "medical", event_id, commitment)
+            audit = self._insert_genesis(session, patient_id, "audit", event_id, commitment)
+            return {"patient": self._decode_patient(stored), "medical_genesis": medical, "audit_genesis": audit}
 
         try:
             result = self._run_transaction(operation)
+        except PatientAlreadyExists:
+            raise
         except Exception:
+            if not allow_existing:
+                if self.patients.find_one({"patient_id": patient_id}):
+                    raise PatientAlreadyExists("patient_id already exists") from None
+                raise
             # A concurrent idempotent registration may win the unique patient index.
             if not self.patients.find_one({"patient_id": patient_id}):
                 raise
-            result = {key: value for key, value in self.patients.find_one({"patient_id": patient_id}).items() if key != "_id"}
+            result = {"patient": self._decode_patient(self.patients.find_one({"patient_id": patient_id}))}
         self.checkpoint_patient(patient_id)
         return result
+
+    def _decode_patient(self, document: Mapping[str, Any]) -> dict[str, Any]:
+        stored = {key: value for key, value in document.items() if key != "_id"}
+        envelope = stored.get("encrypted_profile")
+        if envelope is None:
+            return stored
+        version = int(stored.get("profile_version", 1))
+        profile = self.encryption_keyring.decrypt(
+            envelope,
+            patient_id=str(stored["patient_id"]),
+            document_id=str(stored["patient_id"]),
+            version=version,
+            content_type="patient-profile",
+        )
+        return {**profile, "patient_id": stored["patient_id"], "synthetic": stored.get("synthetic", True),
+                "created_at": stored.get("created_at"), "profile_version": version}
+
+    def update_patient_profile(
+        self, patient_id: str, changes: Mapping[str, Any], *, actor_id: str
+    ) -> dict[str, Any]:
+        current = self.get_patient(patient_id)
+        if current is None:
+            raise PatientNotFound("patient does not exist")
+        version = int(current.get("profile_version", 1)) + 1
+        profile = {**current, **dict(changes), "patient_id": patient_id, "synthetic": True,
+                   "profile_version": version, "modified_at": utcnow()}
+        updated_at = utcnow()
+        envelope = self.encryption_keyring.encrypt(
+            profile, patient_id=patient_id, document_id=patient_id, version=version, content_type="patient-profile"
+        )
+        commitment = self.encryption_keyring.commitment(profile)
+        event_id = f"PATIENT-{uuid4()}"
+
+        def operation(session: Any) -> None:
+            result = self.patients.update_one(
+                {"patient_id": patient_id, "$or": [
+                    {"profile_version": version - 1}, {"profile_version": {"$exists": False}}
+                ]},
+                {"$set": {"profile_version": version, "encrypted_profile": envelope}},
+                session=session,
+            )
+            if result.modified_count != 1:
+                raise RuntimeError("Patient profile changed during update; reload and retry")
+            self.patient_versions.insert_one(
+                {"patient_id": patient_id, "version": version, "created_at": updated_at,
+                 "actor_id": actor_id, "encrypted_profile": envelope,
+                 "supersedes_version": version - 1},
+                session=session,
+            )
+            for ledger_type in ("medical", "audit"):
+                self._append_in_transaction(
+                    session,
+                    patient_id=patient_id,
+                    ledger_type=ledger_type,
+                    event_id=event_id,
+                    event_type="PATIENT_UPDATED",
+                    content_hash=commitment,
+                    timestamp=updated_at,
+                )
+
+        self._run_transaction(operation)
+        self.checkpoint_patient(patient_id)
+        return self.get_patient(patient_id) or {}
 
     def _append_in_transaction(
         self,
@@ -313,13 +415,32 @@ class MongoLedgerRepository:
         if not isinstance(patient_id, str) or not isinstance(record_id, str) or not record_id:
             raise ValueError("record requires patient_id and record_id")
         self._validate_patient_id(patient_id)
-        fingerprint = self._fingerprint(document)
+        fingerprint = self.encryption_keyring.commitment(document)
         operation_name = "create_medical_record"
         idem_id = self._idempotency_identity(patient_id, operation_name, idempotency_key)
         event_id = f"RECORD-{uuid4()}"
         created_at = utcnow()
         stored_document = {**document, "created_at": created_at}
-        content_hash = record_hash(stored_document)
+        version = int(stored_document.get("version", 1))
+        envelope = self.encryption_keyring.encrypt(
+            stored_document,
+            patient_id=patient_id,
+            document_id=record_id,
+            version=version,
+            content_type="medical-record",
+        )
+        stored = {
+            "patient_id": patient_id,
+            "record_id": record_id,
+            "record_type": document.get("record_type", "unknown"),
+            "occurred_at": document.get("occurred_at"),
+            "version": version,
+            "supersedes_record_id": document.get("supersedes_record_id"),
+            "synthetic": bool(document.get("synthetic", True)),
+            "created_at": created_at,
+            "encrypted_payload": envelope,
+        }
+        content_hash = self.encryption_keyring.commitment(stored_document)
 
         def operation(session: Any) -> dict[str, Any]:
             previous = self.idempotency.find_one({"_id": idem_id}, session=session)
@@ -332,14 +453,13 @@ class MongoLedgerRepository:
                 medical = self.medical_blocks.find_one({"block_id": previous["medical_block_id"]}, session=session)
                 audit = self.audit_blocks.find_one({"block_id": previous["audit_block_id"]}, session=session)
                 return {
-                    "record": {key: value for key, value in stored_record.items() if key != "_id"},
+                    "record": self._decode_record(stored_record),
                     "medical_block": {key: value for key, value in medical.items() if key != "_id"},
                     "audit_block": {key: value for key, value in audit.items() if key != "_id"},
                 }
 
             if not self.patients.find_one({"patient_id": patient_id}, session=session):
                 raise PatientNotFound("patient ledger has not been registered")
-            stored = stored_document
             self.records.insert_one(dict(stored), session=session)
             medical = self._append_in_transaction(
                 session,
@@ -381,7 +501,7 @@ class MongoLedgerRepository:
                 },
                 session=session,
             )
-            return {"record": stored, "medical_block": medical, "audit_block": audit}
+            return {"record": self._decode_record(stored), "medical_block": medical, "audit_block": audit}
 
         return self._run_transaction(operation)
 
@@ -407,12 +527,58 @@ class MongoLedgerRepository:
         cursor = self.patients.find({"synthetic": True}).sort("patient_id", ASCENDING).skip(offset).limit(limit)
         public_fields = {"patient_id", "display_name", "organization_id", "status", "synthetic"}
         return [
-            {key: value for key, value in patient.items() if key in public_fields}
+            {key: value for key, value in self._decode_patient(patient).items() if key in public_fields}
             for patient in cursor
         ]
 
     def get_patient(self, patient_id: str) -> dict[str, Any] | None:
-        return self._without_mongo_id(self.patients.find_one({"patient_id": patient_id, "synthetic": True}))
+        document = self.patients.find_one({"patient_id": patient_id, "synthetic": True})
+        return self._decode_patient(document) if document else None
+
+    def list_patient_versions(self, patient_id: str) -> list[dict[str, Any]]:
+        versions = self.patient_versions.find({"patient_id": patient_id}).sort("version", ASCENDING)
+        result = []
+        for version_doc in versions:
+            version = int(version_doc["version"])
+            profile = self.encryption_keyring.decrypt(
+                version_doc["encrypted_profile"], patient_id=patient_id, document_id=patient_id,
+                version=version, content_type="patient-profile",
+            ) if version_doc.get("encrypted_profile") else {}
+            result.append({"patient_id": patient_id, "version": version,
+                           "created_at": version_doc.get("created_at"), "actor_id": version_doc.get("actor_id"),
+                           "supersedes_version": version_doc.get("supersedes_version"), "profile": profile})
+        return result
+
+    def _decode_record(self, document: Mapping[str, Any] | None) -> dict[str, Any] | None:
+        if document is None:
+            return None
+        stored = {key: value for key, value in document.items() if key != "_id"}
+        envelope = stored.get("encrypted_payload")
+        if envelope is None:
+            return stored
+        plaintext = self._record_plaintext(stored)
+        return plaintext
+
+    def _record_plaintext(self, document: Mapping[str, Any]) -> dict[str, Any]:
+        envelope = document.get("encrypted_payload")
+        if envelope is None:
+            return {key: value for key, value in document.items() if key != "_id"}
+        return self.encryption_keyring.decrypt(
+            envelope,
+            patient_id=str(document["patient_id"]),
+            document_id=str(document["record_id"]),
+            version=int(document.get("version", 1)),
+            content_type="medical-record",
+        )
+
+    def _record_commitment_for_verification(self, stored: Mapping[str, Any], expected_hash: str) -> str:
+        plaintext = self._record_plaintext(stored)
+        if expected_hash.startswith("hmac-sha256:"):
+            parts = expected_hash.split(":", 2)
+            if len(parts) != 3:
+                raise EncryptionError("Record commitment format is invalid")
+            return self.encryption_keyring.commitment(plaintext, key_id=parts[1])
+        return record_hash(plaintext)
 
     def get_records(
         self, patient_id: str, *, limit: int = 100, offset: int = 0, record_type: str | None = None
@@ -420,11 +586,20 @@ class MongoLedgerRepository:
         query: dict[str, Any] = {"patient_id": patient_id}
         if record_type:
             query["record_type"] = record_type
-        cursor = self.records.find(query).sort([("occurred_at", ASCENDING), ("record_id", ASCENDING)]).skip(offset).limit(limit)
-        return [self._without_mongo_id(record) for record in cursor]
+        cursor = self.records.find(query)
+        records = [self._decode_record(record) for record in cursor]
+        records.sort(key=lambda item: (self._sort_date(item.get("occurred_at")), str(item.get("record_id", ""))))
+        return records[offset : offset + limit]
+
+    @staticmethod
+    def _sort_date(value: Any) -> str:
+        if isinstance(value, datetime):
+            return value.isoformat()
+        return str(value or "")
 
     def get_record(self, patient_id: str, record_id: str) -> dict[str, Any] | None:
-        return self._without_mongo_id(self.records.find_one({"patient_id": patient_id, "record_id": record_id}))
+        document = self.records.find_one({"patient_id": patient_id, "record_id": record_id})
+        return self._decode_record(document)
 
     def has_record_successor(self, patient_id: str, record_id: str) -> bool:
         return self.records.find_one(
@@ -477,6 +652,72 @@ class MongoLedgerRepository:
             medical_blocks=self.list_blocks(patient_id, "medical"),
             audit_blocks=self.list_blocks(patient_id, "audit"),
             records=self.list_records(patient_id),
+            record_commitment=self._record_commitment_for_verification,
             keyring=self.keyring,
             checkpoint=checkpoint,
         )
+
+    def migrate_plaintext_documents(self) -> dict[str, Any]:
+        """Encrypt legacy patient and record documents in place; decrypt remains reversible."""
+        result: dict[str, Any] = {"patients_migrated": 0, "records_migrated": 0, "failed": []}
+        for document in self.patients.find(
+            {"synthetic": True, "encrypted_profile": {"$exists": False}}
+        ).batch_size(100):
+            patient_id = str(document.get("patient_id", ""))
+            version = int(document.get("profile_version", 1))
+            profile = {key: value for key, value in document.items() if key != "_id"}
+            try:
+                envelope = self.encryption_keyring.encrypt(
+                    profile, patient_id=patient_id, document_id=patient_id, version=version,
+                    content_type="patient-profile",
+                )
+                keep = {key: value for key, value in profile.items()
+                        if key in {"patient_id", "synthetic", "created_at"}}
+                update = {**keep, "profile_version": version, "encrypted_profile": envelope}
+                unset = {key: "" for key in profile if key not in keep}
+                operation = {"$set": update}
+                if unset:
+                    operation["$unset"] = unset
+                migrated = self.patients.update_one(
+                    {"_id": document["_id"], "encrypted_profile": {"$exists": False}}, operation
+                )
+                if migrated.modified_count:
+                    self.patient_versions.update_one(
+                        {"patient_id": patient_id, "version": version},
+                        {"$setOnInsert": {"patient_id": patient_id, "version": version,
+                                           "created_at": profile.get("created_at", utcnow()),
+                                           "actor_id": "encryption-migration", "encrypted_profile": envelope}},
+                        upsert=True,
+                    )
+                    result["patients_migrated"] += 1
+            except Exception as error:
+                result["failed"].append({"document_type": "patient", "patient_id": patient_id,
+                                         "error": type(error).__name__})
+        for document in self.records.find(
+            {"synthetic": True, "encrypted_payload": {"$exists": False}}
+        ).batch_size(100):
+            patient_id = str(document.get("patient_id", ""))
+            record_id = str(document.get("record_id", ""))
+            version = int(document.get("version", 1))
+            plaintext = {key: value for key, value in document.items() if key != "_id"}
+            try:
+                envelope = self.encryption_keyring.encrypt(
+                    plaintext, patient_id=patient_id, document_id=record_id, version=version,
+                    content_type="medical-record",
+                )
+                keep = {key: value for key, value in plaintext.items()
+                        if key in {"patient_id", "record_id", "record_type", "occurred_at", "version",
+                                   "supersedes_record_id", "synthetic", "created_at"}}
+                update = {**keep, "encrypted_payload": envelope}
+                unset = {key: "" for key in plaintext if key not in keep}
+                operation = {"$set": update}
+                if unset:
+                    operation["$unset"] = unset
+                migrated = self.records.update_one(
+                    {"_id": document["_id"], "encrypted_payload": {"$exists": False}}, operation
+                )
+                result["records_migrated"] += migrated.modified_count
+            except Exception as error:
+                result["failed"].append({"document_type": "record", "patient_id": patient_id,
+                                         "record_id": record_id, "error": type(error).__name__})
+        return result

@@ -25,9 +25,15 @@ def tamper_demo_record(repository: MongoLedgerRepository, *, patient_id: str, re
         repository.demo_tamper_backups.insert_one(deepcopy(record))
     except DuplicateKeyError:
         raise TamperConflict("A demo record is already altered; restore it first") from None
+    envelope = record.get("encrypted_payload") or {}
+    ciphertext = envelope.get("ciphertext")
+    if not ciphertext:
+        repository.demo_tamper_backups.delete_one({"_id": record["_id"]})
+        raise LookupError("Seeded encrypted synthetic record not found")
+    mutated = ("A" if ciphertext[0] != "A" else "B") + ciphertext[1:]
     result = repository.records.update_one(
         {"_id": record["_id"], "synthetic": True},
-        {"$set": {"summary": f"{record['summary']} [DEMO TAMPERED]"}},
+        {"$set": {"encrypted_payload.ciphertext": mutated}},
     )
     if result.modified_count != 1:
         repository.demo_tamper_backups.delete_one({"_id": record["_id"]})

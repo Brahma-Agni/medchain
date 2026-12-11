@@ -135,3 +135,20 @@ def test_http_routes_require_auth_and_enforce_patient_scope(mongo_repo):
             assert other_patient.status_code == 404
     finally:
         app.dependency_overrides.pop(_repository, None)
+
+
+def test_profile_update_cors_preflight_allows_put_without_credentials():
+    with TestClient(app) as client:
+        response = client.options(
+            "/api/v1/patients/PAT-9101",
+            headers={
+                "Origin": "http://localhost:5173",
+                "Access-Control-Request-Method": "PUT",
+                "Access-Control-Request-Headers": "authorization,content-type",
+            },
+        )
+
+    assert response.status_code == 200
+    assert response.headers["access-control-allow-origin"] == "http://localhost:5173"
+    assert "PUT" in response.headers["access-control-allow-methods"]
+    assert "access-control-allow-credentials" not in response.headers

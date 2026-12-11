@@ -6,6 +6,7 @@ from functools import lru_cache
 from datetime import datetime, timezone
 from typing import Any, Literal
 from uuid import uuid4
+import hashlib
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
@@ -16,6 +17,8 @@ from app.core.config import (
     CHECKPOINT_DIR,
     DEMO_MODE,
     MEDCHAIN_DEMO_USERS_JSON,
+    MEDCHAIN_ENCRYPTION_KEY_ID,
+    MEDCHAIN_ENCRYPTION_KEYS_JSON,
     MEDCHAIN_PUBLIC_BASE_URL,
     MEDCHAIN_SIGNING_KEY_ID,
     MEDCHAIN_SIGNING_PRIVATE_KEY_B64,
@@ -25,8 +28,10 @@ from app.core.config import (
     MEDCHAIN_TRUSTED_PUBLIC_KEYS_JSON,
 )
 from app.crypto.keys import SigningKey, load_keyring
+from app.crypto.encryption import EncryptionError, EncryptionKeyring
 from app.domain.seed import seed_synthetic_dataset
 from app.domain.migration import ImportValidationError, import_synthetic_records
+from app.domain.patient_import import PatientImportError, import_patients, preview_patient_import
 from app.domain.tamper import TamperConflict, restore_demo_record, tamper_demo_record
 from app.domain.security import (
     AuthenticationError,
@@ -42,7 +47,7 @@ from app.domain.security import (
     validate_qr_token,
     record_security_event,
 )
-from app.repositories.mongo_ledger import MongoLedgerRepository, PatientNotFound
+from app.repositories.mongo_ledger import MongoLedgerRepository, PatientAlreadyExists, PatientNotFound
 
 router = APIRouter(prefix="/api/v1")
 
@@ -66,6 +71,39 @@ class SyntheticRecordRequest(BaseModel):
     notes: str = Field(default="", max_length=2000)
 
 
+class PatientCreateRequest(BaseModel):
+    patient_id: str | None = Field(default=None, max_length=64)
+    display_name: str = Field(min_length=1, max_length=120)
+    date_of_birth: str | None = Field(default=None, max_length=10)
+    sex: str | None = Field(default=None, max_length=40)
+    allergies: list[str] = Field(default_factory=list, max_length=50)
+    conditions: list[str] = Field(default_factory=list, max_length=50)
+    provider_id: str | None = Field(default=None, max_length=80)
+    organization_id: str | None = Field(default=None, max_length=80)
+    status: str = Field(default="active", max_length=40)
+    synthetic: bool = True
+
+
+class PatientUpdateRequest(BaseModel):
+    display_name: str | None = Field(default=None, min_length=1, max_length=120)
+    date_of_birth: str | None = Field(default=None, max_length=10)
+    sex: str | None = Field(default=None, max_length=40)
+    allergies: list[str] | None = Field(default=None, max_length=50)
+    conditions: list[str] | None = Field(default=None, max_length=50)
+    provider_id: str | None = Field(default=None, max_length=80)
+    organization_id: str | None = Field(default=None, max_length=80)
+    status: str | None = Field(default=None, max_length=40)
+    synthetic: bool | None = None
+
+
+class PatientImportRequest(BaseModel):
+    source_format: Literal["csv", "json"]
+    source_system: str = Field(min_length=1, max_length=120)
+    synthetic: bool
+    content: str = Field(max_length=1_000_000)
+    idempotency_key: str | None = Field(default=None, min_length=1, max_length=128)
+
+
 class QRIssueRequest(BaseModel):
     scopes: list[str] = Field(min_length=1, max_length=5)
     expires_in_minutes: int = Field(default=15, ge=1, le=60)
@@ -87,6 +125,7 @@ def _repository() -> MongoLedgerRepository:
     try:
         signing_key = SigningKey.from_base64(MEDCHAIN_SIGNING_KEY_ID, MEDCHAIN_SIGNING_PRIVATE_KEY_B64)
         keyring = load_keyring(MEDCHAIN_TRUSTED_PUBLIC_KEYS_JSON)
+        encryption_keyring = EncryptionKeyring.from_json(MEDCHAIN_ENCRYPTION_KEY_ID, MEDCHAIN_ENCRYPTION_KEYS_JSON)
     except (ValueError, RuntimeError):
         raise HTTPException(status_code=503, detail="Ledger signing configuration is invalid") from None
     client = MongoClient(
@@ -99,6 +138,7 @@ def _repository() -> MongoLedgerRepository:
         database_name=MONGODB_DB_NAME,
         signing_key=signing_key,
         keyring=keyring,
+        encryption_keyring=encryption_keyring,
         checkpoint_dir=CHECKPOINT_DIR,
     )
     if DEMO_MODE:
@@ -165,6 +205,7 @@ def patient_access(permission: str):
             raise HTTPException(status_code=404, detail="Patient not found") from None
         event_type = {
             "patient:read": "RECORD_READ",
+            "patient:history": "PATIENT_READ",
             "records:read": "RECORD_READ",
             "ledger:read": "LEDGER_READ",
             "audit:read": "AUDIT_READ",
@@ -173,6 +214,10 @@ def patient_access(permission: str):
         if event_type:
             try:
                 audit_patient_action(repository, patient_id=patient_id, event_type=event_type, actor_id=user["user_id"])
+            except EncryptionError:
+                record_security_event(repository, action="DECRYPTION_FAILURE", outcome="DENIED",
+                                      user_id=user["user_id"], patient_id=patient_id)
+                raise HTTPException(status_code=503, detail="Encrypted patient data could not be authenticated") from None
             except RuntimeError:
                 raise HTTPException(status_code=503, detail="Required audit could not be recorded") from None
         return user
@@ -197,11 +242,37 @@ def admin_access(
     return user
 
 
-def _require_patient(repository: MongoLedgerRepository, patient_id: str) -> dict[str, Any]:
-    patient = repository.get_patient(patient_id)
+def _require_patient(repository: MongoLedgerRepository, patient_id: str, actor_id: str | None = None) -> dict[str, Any]:
+    try:
+        patient = repository.get_patient(patient_id)
+    except EncryptionError:
+        record_security_event(repository, action="DECRYPTION_FAILURE", outcome="DENIED",
+                              user_id=actor_id, patient_id=patient_id)
+        raise HTTPException(status_code=503, detail="Encrypted patient data could not be authenticated") from None
     if patient is None:
         raise HTTPException(status_code=404, detail="Patient not found")
     return patient
+
+
+def _get_patient_records(repository: MongoLedgerRepository, patient_id: str, actor_id: str | None = None) -> list[dict[str, Any]]:
+    try:
+        return repository.get_records(patient_id)
+    except EncryptionError:
+        record_security_event(repository, action="DECRYPTION_FAILURE", outcome="DENIED",
+                              user_id=actor_id, patient_id=patient_id)
+        raise HTTPException(status_code=503, detail="Encrypted record data could not be authenticated") from None
+
+
+def _validate_profile_lists(profile: dict[str, Any]) -> None:
+    for field in ("allergies", "conditions"):
+        values = profile.get(field)
+        if values is None:
+            if field in profile:
+                profile[field] = []
+            continue
+        if len(values) > 50 or any(not value.strip() or len(value.strip()) > 240 for value in values):
+            raise HTTPException(status_code=422, detail=f"{field} entries must contain 1-240 characters")
+        profile[field] = [value.strip() for value in values]
 
 
 def _verification_document(result: Any) -> dict[str, Any]:
@@ -280,8 +351,140 @@ def list_patients(
         record_security_event(repository, action="PATIENT_DIRECTORY_READ", outcome="DENIED", user_id=_user.get("user_id"))
         raise HTTPException(status_code=403, detail="Access denied")
     record_security_event(repository, action="PATIENT_DIRECTORY_READ", outcome="ALLOWED", user_id=_user["user_id"])
-    patients = repository.list_patients(limit=limit, offset=offset)
+    try:
+        patients = repository.list_patients(limit=limit, offset=offset)
+    except EncryptionError:
+        record_security_event(repository, action="DECRYPTION_FAILURE", outcome="DENIED", user_id=_user.get("user_id"))
+        raise HTTPException(status_code=503, detail="Encrypted patient data could not be authenticated") from None
     return {"items": patients, "limit": limit, "offset": offset}
+
+
+@router.post("/patients", status_code=201)
+def create_patient(
+    request: PatientCreateRequest,
+    user: dict[str, Any] = Depends(current_user),
+    repository: MongoLedgerRepository = Depends(_repository),
+) -> dict[str, Any]:
+    try:
+        authorize(repository, user=user, permission="patient:create")
+    except AuthorizationError:
+        raise HTTPException(status_code=403, detail="Access denied") from None
+    if request.synthetic is not True:
+        raise HTTPException(status_code=422, detail="Only fictional synthetic patients can be created")
+    patient_id = request.patient_id or f"PAT-{uuid4().hex[:8].upper()}"
+    profile = request.model_dump(exclude={"patient_id", "synthetic"}, exclude_none=True)
+    _validate_profile_lists(profile)
+    if profile.get("date_of_birth"):
+        try:
+            datetime.strptime(profile["date_of_birth"], "%Y-%m-%d")
+        except ValueError:
+            raise HTTPException(status_code=422, detail="date_of_birth must use YYYY-MM-DD") from None
+    if repository.patients.find_one({"patient_id": patient_id}, {"_id": 1}):
+        raise HTTPException(status_code=409, detail="Patient ID already exists")
+    try:
+        created = repository.register_patient(patient_id, profile, allow_existing=False)
+        record_security_event(repository, action="PATIENT_CREATED", outcome="ALLOWED",
+                              user_id=user["user_id"], patient_id=patient_id)
+        return created["patient"]
+    except PatientAlreadyExists:
+        raise HTTPException(status_code=409, detail="Patient ID already exists") from None
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from None
+    except Exception:
+        raise HTTPException(status_code=503, detail="Patient could not be created") from None
+
+
+@router.post("/patients/import/preview")
+def preview_patients(
+    request: PatientImportRequest,
+    _user: dict[str, Any] = Depends(admin_access),
+    repository: MongoLedgerRepository = Depends(_repository),
+) -> dict[str, Any]:
+    if request.synthetic is not True:
+        raise HTTPException(status_code=422, detail="Only synthetic patient files can be imported")
+    try:
+        return preview_patient_import(repository, source_format=request.source_format, content=request.content)
+    except PatientImportError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from None
+
+
+@router.post("/patients/import")
+def import_patient_batch(
+    request: PatientImportRequest,
+    user: dict[str, Any] = Depends(admin_access),
+    repository: MongoLedgerRepository = Depends(_repository),
+) -> dict[str, Any]:
+    if request.synthetic is not True:
+        raise HTTPException(status_code=422, detail="Only synthetic patient files can be imported")
+    key = request.idempotency_key or hashlib.sha256(request.content.encode("utf-8")).hexdigest()
+    record_security_event(repository, action="PATIENT_IMPORT_STARTED", outcome="ALLOWED", user_id=user["user_id"])
+    try:
+        report = import_patients(
+            repository, source_format=request.source_format, content=request.content,
+            source_system=request.source_system, imported_by=user["user_id"], idempotency_key=key,
+        )
+        record_security_event(repository, action="PATIENT_IMPORT_COMPLETED", outcome="ALLOWED", user_id=user["user_id"])
+        return report
+    except PatientImportError as error:
+        record_security_event(repository, action="PATIENT_IMPORT_COMPLETED", outcome="DENIED", user_id=user["user_id"])
+        raise HTTPException(status_code=422, detail=str(error)) from None
+
+
+@router.get("/patients/imports/{job_id}")
+def get_patient_import(job_id: str, _user: dict[str, Any] = Depends(admin_access),
+                       repository: MongoLedgerRepository = Depends(_repository)) -> dict[str, Any]:
+    job = repository.patient_import_jobs.find_one({"job_id": job_id}, {"_id": 0, "idempotency_key": 0})
+    if not job:
+        raise HTTPException(status_code=404, detail="Import job not found")
+    return job
+
+
+@router.get("/patients/{patient_id}/versions")
+def get_patient_versions(
+    patient_id: str,
+    _user: dict[str, Any] = Depends(patient_access("patient:history")),
+    repository: MongoLedgerRepository = Depends(_repository),
+) -> dict[str, Any]:
+    _require_patient(repository, patient_id)
+    try:
+        return {"items": repository.list_patient_versions(patient_id)}
+    except EncryptionError:
+        record_security_event(repository, action="DECRYPTION_FAILURE", outcome="DENIED", patient_id=patient_id)
+        raise HTTPException(status_code=503, detail="Encrypted patient data could not be authenticated") from None
+
+
+@router.put("/patients/{patient_id}")
+def update_patient(
+    patient_id: str,
+    request: PatientUpdateRequest,
+    user: dict[str, Any] = Depends(patient_access("patient:update")),
+    repository: MongoLedgerRepository = Depends(_repository),
+) -> dict[str, Any]:
+    existing = _require_patient(repository, patient_id, user.get("user_id"))
+    changes = request.model_dump(exclude_unset=True, exclude={"synthetic"})
+    if request.synthetic is False:
+        raise HTTPException(status_code=422, detail="Only fictional synthetic patients can be updated")
+    if not changes:
+        raise HTTPException(status_code=422, detail="Provide at least one patient field to update")
+    if "display_name" in changes and (not changes["display_name"] or not changes["display_name"].strip()):
+        raise HTTPException(status_code=422, detail="display_name cannot be blank")
+    _validate_profile_lists(changes)
+    if changes.get("date_of_birth"):
+        try:
+            datetime.strptime(changes["date_of_birth"], "%Y-%m-%d")
+        except ValueError:
+            raise HTTPException(status_code=422, detail="date_of_birth must use YYYY-MM-DD") from None
+    try:
+        updated = repository.update_patient_profile(patient_id, changes, actor_id=user["user_id"])
+        record_security_event(repository, action="PATIENT_UPDATED", outcome="ALLOWED",
+                              user_id=user["user_id"], patient_id=patient_id)
+        return updated
+    except EncryptionError:
+        record_security_event(repository, action="DECRYPTION_FAILURE", outcome="DENIED",
+                              user_id=user["user_id"], patient_id=patient_id)
+        raise HTTPException(status_code=503, detail="Encrypted patient data could not be authenticated") from None
+    except RuntimeError:
+        raise HTTPException(status_code=409, detail="Patient changed during update; reload and try again") from None
 
 
 @router.get("/patients/{patient_id}")
@@ -290,7 +493,7 @@ def get_patient(
     _user: dict[str, Any] = Depends(patient_access("patient:read")),
     repository: MongoLedgerRepository = Depends(_repository),
 ) -> dict[str, Any]:
-    return _require_patient(repository, patient_id)
+    return _require_patient(repository, patient_id, _user.get("user_id"))
 
 
 @router.get("/patients/{patient_id}/records")
@@ -302,8 +505,14 @@ def get_records(
     _user: dict[str, Any] = Depends(patient_access("records:read")),
     repository: MongoLedgerRepository = Depends(_repository),
 ) -> dict[str, Any]:
-    _require_patient(repository, patient_id)
-    return {"items": repository.get_records(patient_id, limit=limit, offset=offset, record_type=record_type), "limit": limit, "offset": offset}
+    _require_patient(repository, patient_id, _user.get("user_id"))
+    try:
+        records = repository.get_records(patient_id, limit=limit, offset=offset, record_type=record_type)
+    except EncryptionError:
+        record_security_event(repository, action="DECRYPTION_FAILURE", outcome="DENIED",
+                              user_id=_user.get("user_id"), patient_id=patient_id)
+        raise HTTPException(status_code=503, detail="Encrypted record data could not be authenticated") from None
+    return {"items": records, "limit": limit, "offset": offset}
 
 
 def _save_synthetic_record(
@@ -356,7 +565,7 @@ def create_patient_record(
     user: dict[str, Any] = Depends(patient_access("records:create")),
     repository: MongoLedgerRepository = Depends(_repository),
 ) -> dict[str, Any]:
-    _require_patient(repository, patient_id)
+    _require_patient(repository, patient_id, user.get("user_id"))
     record_id = f"REC-{patient_id[-4:]}-{uuid4().hex[:12]}"
     return _save_synthetic_record(
         patient_id=patient_id, request=request, user=user, repository=repository,
@@ -393,8 +602,8 @@ def get_patient_bundle(
     user: dict[str, Any] = Depends(patient_access("records:read")),
     repository: MongoLedgerRepository = Depends(_repository),
 ) -> dict[str, Any]:
-    patient = _require_patient(repository, patient_id)
-    records = repository.get_records(patient_id)
+    patient = _require_patient(repository, patient_id, user.get("user_id"))
+    records = _get_patient_records(repository, patient_id, user.get("user_id"))
     try:
         audit_patient_action(
             repository,
@@ -421,8 +630,13 @@ def get_timeline(
     _user: dict[str, Any] = Depends(patient_access("records:read")),
     repository: MongoLedgerRepository = Depends(_repository),
 ) -> dict[str, Any]:
-    _require_patient(repository, patient_id)
-    records = repository.get_records(patient_id, limit=limit, offset=offset)
+    _require_patient(repository, patient_id, _user.get("user_id"))
+    try:
+        records = repository.get_records(patient_id, limit=limit, offset=offset)
+    except EncryptionError:
+        record_security_event(repository, action="DECRYPTION_FAILURE", outcome="DENIED",
+                              user_id=_user.get("user_id"), patient_id=patient_id)
+        raise HTTPException(status_code=503, detail="Encrypted record data could not be authenticated") from None
     return {"items": records, "limit": limit, "offset": offset, "order": "occurred_at_ascending"}
 
 
@@ -492,7 +706,11 @@ def verify_patient(
 ) -> dict[str, Any]:
     _require_patient(repository, patient_id)
     try:
-        return _verification_document(repository.verify_patient(patient_id))
+        result = repository.verify_patient(patient_id)
+        if any(issue.category == "record_decryption" for issue in result.issues):
+            record_security_event(repository, action="DECRYPTION_FAILURE", outcome="DENIED",
+                                  user_id=_user.get("user_id"), patient_id=patient_id)
+        return _verification_document(result)
     except PatientNotFound:
         raise HTTPException(status_code=404, detail="Patient not found") from None
 
@@ -630,3 +848,7 @@ def validate_access(
         raise HTTPException(status_code=403, detail="Access denied") from None
     except RuntimeError:
         raise HTTPException(status_code=503, detail="Required audit could not be recorded") from None
+    except EncryptionError:
+        record_security_event(repository, action="DECRYPTION_FAILURE", outcome="DENIED",
+                              user_id=user.get("user_id") if user else None)
+        raise HTTPException(status_code=503, detail="Encrypted patient data could not be authenticated") from None

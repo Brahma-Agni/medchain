@@ -1,17 +1,18 @@
 # MedChain Architecture
 
-**Status:** Phases 1–9 implemented. The workspace has no Git metadata or `PROJECT_SPEC.json`.
+**Status:** Earlier MedChain phases plus Phase 10 patient intake and application-level encryption implemented. No `PROJECT_SPEC.json` is present.
 
 ## Purpose and limits
 
-MedChain is a local educational simulation using synthetic data. It demonstrates patient-centric record retrieval, two independent patient-scoped ledgers, integrity checks, QR access, and audit history. It is not a production healthcare system, does not use real patient data, and does not implement distributed consensus.
+MedChain is a local educational simulation using synthetic data. It demonstrates patient-centric record retrieval, encrypted patient documents, two independent patient-scoped ledgers, integrity checks, QR access, and audit history. It is not a production healthcare system, does not use real patient data, and does not implement distributed consensus.
 
 ## Runtime shape
 
 ```mermaid
 flowchart LR
   Browser[React + Vite workflows] -->|REST /api/v1 + readiness| API[FastAPI]
-  API -->|MongoDB ping| DB[(MongoDB)]
+  API -->|encrypted profiles and records| DB[(MongoDB)]
+  API -->|AES key versions from environment| Keys[Local key configuration]
 ```
 
 Docker Compose runs `api`, `web`, and `mongo`. MongoDB data lives in a named volume and runs as a one-member replica set for transactional writes. The browser calls the API at a configurable URL, defaulting to `http://localhost:8000`; the API connects to MongoDB at `mongodb://mongo:27017` inside Compose.
@@ -23,10 +24,11 @@ backend/
   app/main.py                 # FastAPI app and health endpoints
   app/api.py                  # Patient, ledger, import, and access routes
   app/core/config.py          # Environment-backed settings
-  app/crypto/                 # Canonical JSON, SHA-256, Ed25519 keys
+  app/crypto/                 # Canonical JSON, SHA-256, AES-GCM, keyed commitments, Ed25519 keys
   app/domain/ledgers/          # Block format, checkpoints, verification
   app/domain/seed.py           # Deterministic fictional dataset
-  app/domain/migration.py      # CSV, JSON, constrained FHIR-shaped imports
+  app/domain/migration.py      # CSV/JSON/FHIR-shaped medical-record imports
+  app/domain/patient_import.py # Preview and idempotent CSV/JSON patient imports
   app/domain/security.py       # Roles, sessions, scoped QR tokens
   app/repositories/            # Transactional MongoDB ledger adapter
   requirements.txt
@@ -44,7 +46,7 @@ PROGRESS.md
 adr/
 ```
 
-The React frontend contains role-aware patient, timeline, QR, ledger, migration, integrity-lab, and versioned record create/amend workflows over the API contracts. Doctors and hospital admins can read, create, and amend synthetic patient records after authentication. Patients can read their own records only. Other roles are denied patient record access. New QR credentials are scoped bearer tokens for profile and record reads; a valid QR link opens a direct-access page without a second login. Tokens are hashed in storage, short-lived, one-use by default, revocable, rate-limited, and audited. The UI removes the URL fragment before validation and identifies that QR possession grants access without identifying the scanner.
+The React frontend contains patient directory/create/edit, bulk import, timeline, QR, ledger, legacy migration, integrity-lab, and versioned record create/amend workflows over the API contracts. Doctors and hospital admins can read/update synthetic patient profiles and create/amend records after authentication. Patients can read their own records only. Other roles are denied patient record access. New QR credentials are scoped bearer tokens for profile and record reads; a valid QR link opens a direct-access page without a second login. Tokens are hashed in storage, short-lived, one-use by default, revocable, rate-limited, and audited. The UI removes the URL fragment before validation and identifies that QR possession grants access without identifying the scanner.
 
 ## Health contract
 
@@ -55,11 +57,15 @@ The React frontend contains role-aware patient, timeline, QR, ledger, migration,
 ## Configuration and security boundary
 
 - Backend settings come from environment variables; `.env.example` contains placeholders only.
-- CORS allows only the configured web origin, with credentials disabled.
+- The repository encrypts full profile and medical-record documents with AES-256-GCM before MongoDB writes. Encryption key IDs and the retained decryption key map are environment-backed and stay outside the database.
+- New record ledger references use a domain-separated HMAC-SHA-256 commitment over canonical plaintext. Block hashes and signatures continue to use the frozen SHA-256/Ed25519 format. Legacy SHA-256 record commitments are verified against the decrypted original document after explicit migration.
+- Profile edits create encrypted immutable versions and signed patient events. Admin CSV/JSON imports support preview, row validation, duplicate detection, idempotency, and persistent job reports. XLSX is not enabled.
+- CORS allows only the configured web origin, only `GET`, `POST`, and `PUT`, with credentials disabled. `PUT` supports the versioned patient profile update route.
 - Application and health responses/logs must not include credentials, connection strings, patient content, or tokens.
 - Phase 1 began without patient endpoints or authentication. Phases 4–6 added patient APIs, demo authentication, QR bearer tokens, migration, and audit events. Phases 7–8 add real frontend workflows, all-patient QR acceptance coverage, and reversible demo-only tampering.
 - Use synthetic/demo labeling from the first UI screen onward.
 - Record amendments create a new immutable version linked to its predecessor; they do not rewrite data included in historical record hashes. See [ADR 0006](adr/0006-versioned-record-operations.md).
+- Encryption envelopes, privacy-preserving commitments, profile history, patient import, and explicit migration are captured in [ADR 0009](adr/0009-encrypted-patient-data-and-imports.md).
 
 ## Initial contracts frozen for Phase 1
 
@@ -76,7 +82,7 @@ See [ADR 0003](adr/0003-ledger-block-and-checkpoint-format.md) for canonical JSO
 
 ## Operating limits
 
-See the design pack in `MedChain_Multi_Agent_Documentation_Pack/MedChain_Docs/`. The ledger core, transactional persistence, eight-patient synthetic seed, patient APIs, constrained migration adapters, role authorization, QR token lifecycle, and audit recording are implemented. The frontend supports those API workflows, including direct QR-link access, camera scanning, and migration reports. QR scans from another device require reachable app and API URLs configured for deployment; localhost is not routable from a separate phone. This simulation is not approved for real patient data or clinical use.
+See the design pack in `MedChain_Multi_Agent_Documentation_Pack/MedChain_Docs/`. Encryption applies to sensitive patient documents, not database metadata or the host volume. The local key configuration must be backed up independently. Legacy migration requires an operator backup and explicit invocation. QR scans from another device require reachable app and API URLs configured for deployment; localhost is not routable from a separate phone. This simulation is not approved for real patient data or clinical use.
 
 ## Patient access policy (ADR 0007)
 

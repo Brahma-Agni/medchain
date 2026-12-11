@@ -1,6 +1,6 @@
 # MedChain Implementation Plan
 
-The detailed phase requirements and exit gates live in `MedChain_Multi_Agent_Documentation_Pack/MedChain_Docs/04_IMPLEMENTATION_AND_AGENT_ORCHESTRATION.md`. This plan tracks execution for this workspace.
+The detailed phase requirements and exit gates live in `MedChain_Multi_Agent_Documentation_Pack/MedChain_Docs/04_IMPLEMENTATION_AND_AGENT_ORCHESTRATION.md`. This plan tracks execution for this workspace. The appended Phase 10 entry is the latest scope and supersedes older descriptions of patient creation, access, and encryption; previous phases are retained as project history.
 
 ## Phase 0 — Reconnaissance and design freeze (complete)
 
@@ -139,3 +139,17 @@ The consent grant workflow and endpoints have been retired. Doctors and hospital
 New QR links open the patient record directly with no second login. The bearer token is restricted to profile and record reads for one patient, stored hashed, one-use by default in the UI, expires in 15 minutes, can be revoked, and is rate-limited and audited. The browser removes the token fragment before validation. The direct-access page discloses that anyone holding an active QR can use it and that the scanner's identity is unknown. Previously issued tokens without bearer access remain subject to the authenticated policy. This remains a synthetic-data educational simulation.
 
 External phone scans require deployment-provided HTTPS addresses in `MEDCHAIN_PUBLIC_BASE_URL` (web), `VITE_API_BASE_URL` (API), and the matching `WEB_ORIGIN`; the local Compose services remain bound to loopback. See [ADR 0008](adr/0008-qr-bearer-record-access.md).
+
+## Phase 10 — Encrypted patient intake and profile versioning (implemented)
+
+| Work item | Acceptance |
+|---|---|
+| AES-256-GCM encryption and environment keyring | Profiles and full record documents are encrypted at the MongoDB repository boundary with 12-byte random nonces, authenticated metadata, key IDs, and patient/document/version/type associated data. Old key IDs remain available for decrypt and verification. |
+| Privacy-preserving record commitments | New record ledger references use domain-separated HMAC-SHA-256; block SHA-256 and Ed25519 formats are unchanged. Existing SHA-256 record hashes remain verifiable after reversible encryption migration. |
+| Patient profile creation and editing | Doctor/admin APIs and directory UI create profiles; updates create encrypted immutable versions and signed medical/audit events. |
+| Patient bulk import | Hospital-admin CSV/JSON preview, validation, duplicate detection, idempotent import jobs, row outcomes, audit events, and saved reports. XLSX is not enabled. |
+| Existing plaintext data migration | Explicit dry-run/apply CLI, synthetic-only batch processing, report, and post-migration ledger verification. Migration is never automatic; operators must back up first. |
+| Existing workflows | Timeline, QR profile/record reads, record create/amend, ledgers, checkpoints, and tamper lab remain connected to encrypted repository reads/writes. |
+| Phase 10 gate | Passed: 39 backend tests, frontend production build, Compose/Python checks, live browser patient CRUD/record/import walkthrough, QR retrieval and one-use rejection, ciphertext-at-rest inspection, and the live Phase 1 smoke script. Evidence is recorded in [PROJECT_STATUS.md](PROJECT_STATUS.md). |
+
+See [ADR 0009](adr/0009-encrypted-patient-data-and-imports.md) for the shared storage, key management, commitment, and migration contracts.

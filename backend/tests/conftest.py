@@ -7,6 +7,7 @@ import pytest
 from pymongo import MongoClient
 
 from app.crypto.keys import KeyRing, SigningKey
+from app.crypto.encryption import EncryptionKeyring
 from app.repositories.mongo_ledger import MongoLedgerRepository
 
 TEST_DATABASE_NAME = "medchain_test_" + uuid4().hex
@@ -23,7 +24,12 @@ def keyring(signing_key: SigningKey) -> KeyRing:
 
 
 @pytest.fixture
-def mongo_repo(tmp_path, signing_key: SigningKey, keyring: KeyRing):
+def encryption_keyring() -> EncryptionKeyring:
+    return EncryptionKeyring.generate("test-encryption-01")
+
+
+@pytest.fixture
+def mongo_repo(tmp_path, signing_key: SigningKey, keyring: KeyRing, encryption_keyring: EncryptionKeyring):
     url = os.environ.get("MONGODB_URL", "mongodb://localhost:27017/?replicaSet=rs0")
     client = MongoClient(url, serverSelectionTimeoutMS=5000, tz_aware=True)
     client.admin.command("ping")
@@ -33,6 +39,7 @@ def mongo_repo(tmp_path, signing_key: SigningKey, keyring: KeyRing):
         database_name=database_name,
         signing_key=signing_key,
         keyring=keyring,
+        encryption_keyring=encryption_keyring,
         checkpoint_dir=tmp_path / "checkpoints",
     )
     try:

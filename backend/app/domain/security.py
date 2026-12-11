@@ -196,9 +196,9 @@ def authorize(
     role = user.get("role")
     role_permissions = {
         "patient": {"patient:read", "records:read", "ledger:read", "audit:read", "verify", "qr:issue", "qr:revoke"},
-        "doctor": {"patient:read", "records:read", "ledger:read", "verify", "qr:issue", "records:create", "records:amend"},
+        "doctor": {"patient:read", "patient:create", "patient:update", "patient:history", "records:read", "ledger:read", "verify", "qr:issue", "records:create", "records:amend"},
         "lab_technician": set(),
-        "hospital_admin": {"patient:read", "records:read", "ledger:read", "audit:read", "verify", "migration:write", "qr:issue", "qr:revoke", "records:create", "records:amend"},
+        "hospital_admin": {"patient:read", "patient:create", "patient:update", "patient:history", "records:read", "ledger:read", "audit:read", "verify", "migration:write", "qr:issue", "qr:revoke", "records:create", "records:amend"},
         "auditor": {"ledger:read", "audit:read", "verify"},
         "researcher": set(),
     }
@@ -328,6 +328,12 @@ def validate_qr_token(repository: MongoLedgerRepository, *, token: str, user: Ma
     if "records:read" in updated["scopes"]:
         result["records"] = repository.get_records(patient_id)
         audit_patient_action(repository, patient_id=patient_id, event_type="RECORD_READ", actor_id=actor_id)
+        verification = repository.verify_patient(patient_id)
+        result["verification"] = {
+            "status": verification.status.value,
+            "checked_blocks": verification.checked_blocks,
+            "checked_records": verification.checked_records,
+        }
     elif "ledger:read" in updated["scopes"]:
         result["medical_ledger"] = repository.list_blocks(patient_id, "medical")
         audit_patient_action(repository, patient_id=patient_id, event_type="ACCESS_GRANTED", actor_id=actor_id)
